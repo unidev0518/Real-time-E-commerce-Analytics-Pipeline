@@ -1,0 +1,303 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Real-time E-commerce Analytics Pipeline
+  Kinesis + Lambda + DynamoDB streaming data pipeline for processing e-commerce events
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    Description: Environment name
+  
+  KinesisShardCount:
+    Type: Number
+    Default: 1
+    Description: Number of Kinesis shards (keep at 1 for free tier)
+    
+  KinesisRetentionHours:
+    Type: Number
+    Default: 24
+    Description: Kinesis data retention period in hours
+
+Globals:
+  Function:
+    Timeout: 30
+    MemorySize: 256
+    Runtime: python3.12
+    Environment:
+      Variables:
+        ENVIRONMENT: !Ref Environment
+
+Resources:
+  # Kinesis Data Stream
+  EcommerceEventsStream:
+    Type: AWS::Kinesis::Stream
+    Properties:
+      Name: !Sub "${Environment}-ecommerce-events"
+      ShardCount: !Ref KinesisShardCount
+      RetentionPeriodHours: !Ref KinesisRetentionHours
+      StreamEncryption:
+        EncryptionType: KMS
+        KeyId: alias/aws/kinesis
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: EcommerceAnalytics
+
+  # Lambda Function for Processing Events
+  EventProcessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${Environment}-ecommerce-event-processor"
+      CodeUri: ../lambda-processor/
+      Handler: lambda_function.lambda_handler
+      Description: Processes e-commerce events from Kinesis and writes to DynamoDB
+      Environment:
+        Variables:
+          PRODUCT_METRICS_TABLE: !Ref ProductMetricsTable
+          USER_SESSIONS_TABLE: !Ref UserSessionsTable
+          HOURLY_STATS_TABLE: !Ref HourlyStatsTable
+          ALERTS_TABLE: !Ref AlertsTable
+      Events:
+        KinesisEvent:
+          Type: Kinesis
+          Properties:
+            Stream: !GetAtt EcommerceEventsStream.Arn
+            StartingPosition: TRIM_HORIZON
+            BatchSize: 10
+            MaximumBatchingWindowInSeconds: 5
+            ParallelizationFactor: 1
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ProductMetricsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UserSessionsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref HourlyStatsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AlertsTable
+        - KinesisStreamReadPolicy:
+            StreamName: !Ref EcommerceEventsStream
+      DeadLetterQueue:
+        Type: SQS
+        TargetArn: !GetAtt ProcessorDeadLetterQueue.Arn
+
+  # Dead Letter Queue for failed Lambda executions
+  ProcessorDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${Environment}-ecommerce-processor-dlq"
+      MessageRetentionPeriod: 1209600  # 14 days
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: EcommerceAnalytics
+
+  # DynamoDB Tables
+  ProductMetricsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${Environment}-ProductMetrics"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: product_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: product_id
+          KeyType: HASH
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: EcommerceAnalytics
+
+  UserSessionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${Environment}-UserSessions"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: user_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: user_id
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: EcommerceAnalytics
+
+  HourlyStatsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${Environment}-HourlyStats"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: hour_bucket
+          AttributeType: S
+      KeySchema:
+        - AttributeName: hour_bucket
+          KeyType: HASH
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: EcommerceAnalytics
+
+  AlertsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${Environment}-Alerts"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: alert_id
+          AttributeType: S
+        - AttributeName: timestamp
+          AttributeType: S
+      KeySchema:
+        - AttributeName: alert_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: TimestampIndex
+          KeySchema:
+            - AttributeName: timestamp
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: EcommerceAnalytics
+
+  # CloudWatch Log Groups
+  EventProcessorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${Environment}-ecommerce-event-processor"
+      RetentionInDays: 14
+
+  # CloudWatch Alarms
+  LambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Environment}-ecommerce-lambda-errors"
+      AlarmDescription: Monitor Lambda function errors
+      MetricName: Errors
+      Namespace: AWS/Lambda
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref EventProcessorFunction
+      TreatMissingData: notBreaching
+
+  KinesisIncomingRecordsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Environment}-kinesis-incoming-records"
+      AlarmDescription: Monitor Kinesis incoming records
+      MetricName: IncomingRecords
+      Namespace: AWS/Kinesis
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: LessThanThreshold
+      Dimensions:
+        - Name: StreamName
+          Value: !Ref EcommerceEventsStream
+      TreatMissingData: breaching
+
+  # IAM Role for Data Generator (optional - for EC2 or local development)
+  DataGeneratorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Environment}-EcommerceDataGeneratorRole"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+          - Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/CloudWatchLogsFullAccess
+      Policies:
+        - PolicyName: KinesisPublishPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - kinesis:PutRecord
+                  - kinesis:PutRecords
+                  - kinesis:DescribeStream
+                Resource: !GetAtt EcommerceEventsStream.Arn
+
+Outputs:
+  KinesisStreamName:
+    Description: Name of the Kinesis stream
+    Value: !Ref EcommerceEventsStream
+    Export:
+      Name: !Sub "${Environment}-EcommerceStreamName"
+
+  KinesisStreamArn:
+    Description: ARN of the Kinesis stream
+    Value: !GetAtt EcommerceEventsStream.Arn
+    Export:
+      Name: !Sub "${Environment}-EcommerceStreamArn"
+
+  LambdaFunctionName:
+    Description: Name of the Lambda function
+    Value: !Ref EventProcessorFunction
+    Export:
+      Name: !Sub "${Environment}-ProcessorFunctionName"
+
+  ProductMetricsTableName:
+    Description: Name of the Product Metrics DynamoDB table
+    Value: !Ref ProductMetricsTable
+    Export:
+      Name: !Sub "${Environment}-ProductMetricsTable"
+
+  UserSessionsTableName:
+    Description: Name of the User Sessions DynamoDB table
+    Value: !Ref UserSessionsTable
+    Export:
+      Name: !Sub "${Environment}-UserSessionsTable"
+
+  HourlyStatsTableName:
+    Description: Name of the Hourly Stats DynamoDB table
+    Value: !Ref HourlyStatsTable
+    Export:
+      Name: !Sub "${Environment}-HourlyStatsTable"
+
+  AlertsTableName:
+    Description: Name of the Alerts DynamoDB table
+    Value: !Ref AlertsTable
+    Export:
+      Name: !Sub "${Environment}-AlertsTable"
+
+  DataGeneratorRoleArn:
+    Description: ARN of the IAM role for data generator
+    Value: !GetAtt DataGeneratorRole.Arn
+    Export:
+      Name: !Sub "${Environment}-DataGeneratorRoleArn"
