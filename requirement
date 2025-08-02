@@ -1,0 +1,13 @@
+Streaming Pipeline with Kinesis + Lambda + DynamoDB
+Goal: Process streaming data in real time and store results.
+AWS Services:
+    - Kinesis Data Stream: Ingest real-time data
+    - Lambda: Serverless data processing (Python or Node.js)
+    - DynamoDB: Store processed output
+    - CloudWatch Logs: Debugging and monitoring
+Data Source: Simulated real-time events (use Python script to push records)
+
+What You Learn:
+    - Real-time ingestion and transformation
+    - Stateless Lambda functions
+    - Writing to NoSQL storage (DynamoDB)
